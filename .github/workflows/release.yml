@@ -1,0 +1,58 @@
+name: release
+
+# Push a version tag to publish a bundle for Systems:
+#   git tag 26.0.1 && git push origin 26.0.1
+# Tags are academic_year.channel.version. Channel 0 is for testing and is
+# published as a pre-release; channel 1 and above is what students get.
+
+on:
+  push:
+    tags: ['*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 'Build bundle (runs tools/check.sh)'
+        run: tools/bundle.sh "$GITHUB_REF_NAME"
+
+      - name: 'Release notes'
+        run: |
+          python3 -I - "$GITHUB_REF_NAME" > dist/notes.md <<'PY'
+          import json, sys
+          m = json.load(open("dist/manifest.json"))
+          print(f"Bundle for {m['module']} ({m['module_name']}), version {sys.argv[1]}.\n")
+          print("VM images Systems needs from LUNA:\n")
+          for img in m["images"]["lab"]:
+              print(f"- `{img}` (lab)")
+          for key, imgs in m["images"]["assessment"].items():
+              for img in imgs:
+                  print(f"- `{img}` (assessment `{key}`)")
+          if m["bridges"]:
+              print("\nBridges:\n")
+              for b in m["bridges"]:
+                  print(f"- `{b['name']}` {b['ip'] or '(no IP given)'}")
+          PY
+
+      - name: 'Publish release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" =~ ^[0-9]+\.0\. ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/*.tar.gz.sha256 \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file dist/notes.md \
+            "${prerelease[@]}"
