@@ -41,6 +41,8 @@ sccvm doesn't run VMs itself. It reads a configuration file for each module and 
 
 Each student gets a private copy of the images in their home directory, so nothing they do inside a VM affects anyone else, and a VM can be reset by deleting that copy. The lab machines use btrfs, and the copy is made with `cp --reflink`, so it is close to instant and shares its blocks with the original. A student's copy only takes up extra disk space as the VM changes it, which is why large images are not a problem.
 
+Assessment VMs work slightly differently. Their images are kept locked on the lab machine until the `access_control` window opens, and sccvm copies them into the student's home when they first launch the VM in that window. When the window closes they are locked again, and local copies are wiped at the next reboot.
+
 ## What you provide
 
 | Where | What |
@@ -95,7 +97,20 @@ A few rules apply:
 - Images should be uncompressed qcow2, and self-contained. Run `qemu-img info <image>.qcow2` and make sure there is no `backing file` line. An image that depends on a backing file boots on your machine but not in the lab. `qemu-img convert -O qcow2 <image> <new>.qcow2` gives you a standalone copy, and it also converts VirtualBox and VMware disks (`.vdi`, `.vmdk`). For an `.ova`, extract it first (it is a tar archive) and convert the `.vmdk` inside.
 - MAC addresses, QMP ports and SPICE ports must each be unique across your VMs. Counting up from the examples is fine.
 - Script names have no `.sh` extension and must be executable (`chmod +x`).
-- If you need different virtual hardware (extra disks, UEFI, more network cards), edit the `qemu-system-x86_64` command and mention it under `NOTES` in `module.env`.
+- If you need different virtual hardware (extra disks, UEFI), edit the `qemu-system-x86_64` command and mention it under `NOTES` in `module.env`.
+
+A VM with more than one network card uses numbered pairs instead of `MAC` and `BRIDGE`, with an optional IP for each bridge so the launch script can warn if the host's bridge isn't set up as expected:
+
+```bash
+MAC1="52:54:00:00:01:01"
+MAC2="52:54:00:00:01:02"
+BRIDGE1="br1"
+BRIDGE2="br2"
+BRIDGE1_IP="192.168.1.1/24"
+BRIDGE2_IP="192.168.2.1/24"
+```
+
+Then add a second `-device virtio-net,...,mac="$MAC2"` and `-netdev` pair to the `qemu-system-x86_64` command. Systems creates every bridge your scripts name on the lab machines, using the IPs you give, so a bridge must have the same IP in every script that uses it.
 
 For each VM with a desktop, copy one of the `bin/<module>_spice_<vm>` scripts and set its `SPICE_PORT` to match the launch script.
 
@@ -138,7 +153,7 @@ LAB_DIR="$PWD" bin/scc_253_launch_kali
 LAB_DIR="$PWD" bin/scc_253_launch_linux
 ```
 
-The bridge has no DHCP or internet access unless you add them, so give the VMs whatever addresses they would use in the lab. It disappears on reboot; `sudo ip link del br1` removes it sooner.
+> On the lab machines, `br1` is the default host-only network on `192.168.1.0/24`: VMs on it can reach each other, but nothing beyond that machine. Your local bridge has no DHCP or internet access unless you add them, so to replicate the lab, give the VMs addresses in `192.168.1.0/24`, the ones they would use in the lab. Other bridges can be set up for more complex network topologies, as well as local edits to the host's `/etc/hosts` for DNS - contact the systems team for more info. 
 
 ### 6. Check and push
 
@@ -153,7 +168,9 @@ In brief, it checks that:
 - the module code is set and the `sccm_0000` placeholder has been replaced everywhere
 - every script in `bin/` is named after the module, has no extension and is executable
 - each launch script fills in all the required values and uses an uncompressed `.qcow2` image
+- `module.env` has a valid `DEPLOY_TO` and a `START_DATE` that isn't in the past
 - image filenames, MAC addresses and ports are not shared between VMs
+- each network card has a bridge, and a bridge has the same IP in every script
 - each SPICE script uses the same port as its VM's launch script
 - every launch script has a matching entry in `sccvm/<module>.toml`, named after its filename
 - `sccvm/<module>.toml` is valid, every VM in it points at a script that exists, and assessment dates are well formed
@@ -163,11 +180,30 @@ The full list, and what it does not check, is in the comment at the top of `tool
 
 ### 7. Upload the images to LUNA
 
-Shut each VM down cleanly, then copy every image listed by `tools/check.sh` to `<LUNA_SHARE_PATH>/<module>/`. Upload the plain `.qcow2` files rather than zipped or compressed versions, and keep the filenames exactly as they appear in your launch scripts.
+LUNA is the University's CIFS (SMB) file share. Shut each VM down cleanly, then copy every image listed by `tools/check.sh` to `<LUNA_SHARE_PATH>/<module>/`. Upload the plain `.qcow2` files rather than zipped or compressed versions, and keep the filenames exactly as they appear in your launch scripts. The `<LUNA_SHARE_PATH>` varies, if you don't have a share set up - reach out to Systems. 
 
-### 8. Let Systems know
+### 8. Tag a release
 
-Email Systems with the URL of your repository, confirmation that the images are on LUNA, and the date students will first need the VMs.
+Systems deploys from releases, not from whatever is on your main branch, so changes only reach the lab machines when you tag them. Versions follow the academic year:
+
+```
+academic_year . channel . version
+26.0.1    testing: Systems deploys it to a test machine for you to try
+26.1.0    live: what students get
+```
+
+So for 2026/27, start with `26.0.1`, and count up (`26.0.2`, ...) for each fix while you test. When you're happy, tag `26.1.0`. Fixes during teaching are `26.1.1`, `26.1.2` and so on.
+
+```bash
+git tag 26.0.1
+git push origin 26.0.1
+```
+
+GitHub then runs `tools/check.sh` again and publishes a release containing a bundle of your scripts, TOML and `module.env` (built by `tools/bundle.sh`). Testing releases are marked as pre-releases. If the check fails, nothing is published: fix it, delete the tag (`git tag -d 26.0.1 && git push origin :26.0.1`) and tag again.
+
+### 9. Let Systems know
+
+Email Systems with the URL of your repository, the version you tagged, confirmation that the images are on LUNA, and the date students will first need the VMs. Do the same for each later release, saying whether any images changed.
 
 ## Repository layout
 
@@ -179,5 +215,8 @@ sccvm/<module>.toml           sccvm configuration for the module
 images/                       local test images, ignored by git
 tools/check.sh                validation, run before handing over
 tools/rename.sh               one-off rename of the sccm_0000 placeholder
+tools/bundle.sh               builds the release bundle (run by GitHub on each tag)
+dist/                         local bundles, ignored by git
+.github/workflows/            check.yml on every push, release.yml on each tag
 CLAUDE.md, AGENTS.md          instructions for AI assistants
 ```
