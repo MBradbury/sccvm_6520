@@ -4,6 +4,16 @@ name: release
 #   git tag 26.0.1 && git push origin 26.0.1
 # Tags are academic_year.channel.version. Channel 0 is for testing and is
 # published as a pre-release; channel 1 and above is what students get.
+#
+# Each tag publishes the bundle twice:
+#   - a GitHub release with <module>-<tag>.tar.gz and its .sha256
+#   - scc-registry.lancs.ac.uk/<namespace>/<module>:<tag>, an OCI artefact
+#     pushed with oras whose one layer is that same .tar.gz
+# <namespace> is the repository owner in lower case (e.g. mbradbury), or the
+# repository variable SCC_REGISTRY_NAMESPACE if set. The registry push needs
+# the repository secrets SCC_REGISTRY_USERNAME and SCC_REGISTRY_PASSWORD, push
+# credentials for that namespace from Systems. Without them it is skipped and
+# only the GitHub release is made.
 
 on:
   push:
@@ -11,6 +21,12 @@ on:
 
 permissions:
   contents: write
+
+env:
+  ORAS_VERSION: 1.4.0
+  REGISTRY: scc-registry.lancs.ac.uk
+  # Checked by the Systems Ansible role (events/teaching/sccvm_lab).
+  ARTEFACT_TYPE: application/vnd.scc.artefact.sccvm-lab
 
 jobs:
   release:
@@ -25,12 +41,87 @@ jobs:
       - name: 'Build bundle (runs tools/check.sh)'
         run: tools/bundle.sh "$GITHUB_REF_NAME"
 
+      - name: 'Work out the registry repository'
+        id: reg
+        env:
+          HAVE_CREDS: ${{ secrets.SCC_REGISTRY_USERNAME != '' && secrets.SCC_REGISTRY_PASSWORD != '' }}
+          NAMESPACE: ${{ vars.SCC_REGISTRY_NAMESPACE }}
+        run: |
+          # shellcheck source=/dev/null
+          source module.env
+          ns="${NAMESPACE:-$GITHUB_REPOSITORY_OWNER}"
+          ns="${ns,,}"
+          echo "repo=$REGISTRY/$ns/$MODULE_CODE" >> "$GITHUB_OUTPUT"
+          echo "module=$MODULE_CODE" >> "$GITHUB_OUTPUT"
+          if [ "$HAVE_CREDS" = true ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No SCC_REGISTRY_USERNAME/SCC_REGISTRY_PASSWORD secrets: skipping the registry push, making the GitHub release only"
+          fi
+
+      # Kept out of ~/.docker and removed at the end, so no credentials are left on the runner.
+      - name: 'Install oras and log in to SCC Registry'
+        if: steps.reg.outputs.push == 'true'
+        env:
+          USERNAME: ${{ secrets.SCC_REGISTRY_USERNAME }}
+          PASSWORD: ${{ secrets.SCC_REGISTRY_PASSWORD }}
+        run: |
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/oras-auth" >> "$GITHUB_ENV"
+          export DOCKER_CONFIG="$RUNNER_TEMP/oras-auth"
+          base="https://github.com/oras-project/oras/releases/download/v$ORAS_VERSION"
+          file="oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$file"
+          curl -fsSL "$base/oras_${ORAS_VERSION}_checksums.txt" | awk -v f="$file" '$2 == f' | sha256sum -c -
+          tar -xzf "$file" oras
+          sudo install -m 0755 oras /usr/local/bin/oras
+          oras version
+          printf '%s' "$PASSWORD" | oras login "$REGISTRY" -u "$USERNAME" --password-stdin
+
+      # The layer's title is the file name, <module>-<tag>.tar.gz; the Ansible role
+      # finds the layer by it. The layer digest is the sha256 in the .sha256 file.
+      - name: 'Push to SCC Registry'
+        if: steps.reg.outputs.push == 'true'
+        env:
+          REPO: ${{ steps.reg.outputs.repo }}
+          MODULE: ${{ steps.reg.outputs.module }}
+        run: |
+          source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          cd dist
+          oras push "$REPO:$GITHUB_REF_NAME" \
+            --artifact-type "$ARTEFACT_TYPE" \
+            --artifact-platform linux/amd64 \
+            --annotation "org.opencontainers.image.title=$MODULE" \
+            --annotation "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "org.opencontainers.image.source=$source" \
+            --annotation "org.scc.ci.run=$source/actions/runs/$GITHUB_RUN_ID" \
+            "$MODULE-$GITHUB_REF_NAME.tar.gz:application/vnd.scc.sccvm-lab.bundle.tar+gzip"
+          layer=$(oras manifest fetch --platform linux/amd64 "$REPO:$GITHUB_REF_NAME" | jq -r '.layers[0].digest')
+          want="sha256:$(cut -d' ' -f1 "$MODULE-$GITHUB_REF_NAME.tar.gz.sha256")"
+          if [ "$layer" != "$want" ]; then
+            echo "::error::Pushed layer is $layer, expected $want"
+            exit 1
+          fi
+          echo "### \`$REPO:$GITHUB_REF_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Layer \`$MODULE-$GITHUB_REF_NAME.tar.gz\` $layer" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 'Log out of SCC Registry'
+        if: always() && steps.reg.outputs.push == 'true'
+        run: rm -rf "$RUNNER_TEMP/oras-auth"
+
       - name: 'Release notes'
+        env:
+          REPO: ${{ steps.reg.outputs.repo }}
+          PUSHED: ${{ steps.reg.outputs.push }}
         run: |
           python3 -I - "$GITHUB_REF_NAME" > dist/notes.md <<'PY'
-          import json, sys
+          import json, os, sys
           m = json.load(open("dist/manifest.json"))
           print(f"Bundle for {m['module']} ({m['module_name']}), version {sys.argv[1]}.\n")
+          if os.environ["PUSHED"] == "true":
+              print(f"Also in the registry as `{os.environ['REPO']}:{sys.argv[1]}`.\n")
           print("VM images Systems needs from LUNA:\n")
           for img in m["images"]["lab"]:
               print(f"- `{img}` (lab)")

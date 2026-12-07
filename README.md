@@ -98,6 +98,7 @@ A few rules apply:
 - MAC addresses, QMP ports and SPICE ports must each be unique across your VMs. Counting up from the examples is fine.
 - Script names have no `.sh` extension and must be executable (`chmod +x`).
 - If you need different virtual hardware (extra disks, UEFI), edit the `qemu-system-x86_64` command and mention it under `NOTES` in `module.env`.
+- A UEFI VM's writable variable store goes next to its image in `images/`. Name it in the launch script as `EFIVARS="<module>_<vm>.fd"` (a bare filename ending in `.fd`), and point the writable `-drive if=pflash` at `$LAB_DIR/images/$EFIVARS`. `tools/check.sh` then lists it with the images to upload to LUNA, and Systems deploy it alongside the image.
 
 A VM with more than one network card uses numbered pairs instead of `MAC` and `BRIDGE`, with an optional IP for each bridge so the launch script can warn if the host's bridge isn't set up as expected:
 
@@ -199,7 +200,7 @@ git tag 26.0.1
 git push origin 26.0.1
 ```
 
-GitHub then runs `tools/check.sh` again and publishes a release containing a bundle of your scripts, TOML and `module.env` (built by `tools/bundle.sh`). Testing releases are marked as pre-releases. If the check fails, nothing is published: fix it, delete the tag (`git tag -d 26.0.1 && git push origin :26.0.1`) and tag again.
+GitHub then runs `tools/check.sh` again and publishes a release containing a bundle of your scripts, TOML and `module.env` (built by `tools/bundle.sh`). Testing releases are marked as pre-releases. If Systems have given you registry push credentials (the repository secrets `SCC_REGISTRY_USERNAME` and `SCC_REGISTRY_PASSWORD`), the same bundle is also pushed to `scc-registry.lancs.ac.uk/<your GitHub username, lower case>/<module>:<version>`; without them that step is skipped. If the check fails, nothing is published: fix it, delete the tag (`git tag -d 26.0.1 && git push origin :26.0.1`) and tag again.
 
 ### 9. Let Systems know
 

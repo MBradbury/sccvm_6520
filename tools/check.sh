@@ -33,6 +33,9 @@
 #     deployed, it finds the student's own copy of the images.
 #   - IMAGE is a bare filename ending in .qcow2 (warning if it is not prefixed
 #     <module>_<vm>.qcow2, matching the script name).
+#   - EFIVARS, if set (a UEFI VM's writable variable store), is a bare filename
+#     ending in .fd. It lives in images/ next to the image, goes to LUNA with it
+#     and is deployed with it, so it is listed and checked like an image.
 #   - MAC looks like 52:54:00:xx:xx:xx, and ports are numbers in 1025-65535.
 #
 # Uniqueness across all VMs
@@ -229,6 +232,7 @@ for vm, p in launch.items():
 # 3. Launch scripts: unique image / MAC / ports --------------------------------
 images, macs, ports = {}, {}, {}
 vm_image = {}
+vm_efivars = {}  # vm -> EFIVARS .fd file, deployed alongside its image
 bridges = {}  # bridge name -> {ip: [scripts]}
 for vm, p in launch.items():
     v = fill_in(p)
@@ -279,6 +283,15 @@ for vm, p in launch.items():
             warn(f"{rel}: IMAGE={img!r} - suggest {CODE}_{vm}.qcow2 to match the script name")
         images.setdefault(img, []).append(rel)
         vm_image[vm] = img
+
+    efi = v.get("EFIVARS", "")
+    if efi:
+        if "/" in efi:
+            err(f"{rel}: EFIVARS={efi!r} must be a bare filename (no folders) - it lives in images/ with the image")
+        elif not efi.endswith(".fd"):
+            err(f"{rel}: EFIVARS={efi!r} should be the UEFI variable store, ending in .fd")
+        images.setdefault(efi, []).append(rel)
+        vm_efivars[vm] = efi
 
     for key in ("QMP_PORT", "SPICE_PORT"):
         port = v.get(key, "")
@@ -415,7 +428,7 @@ for e in errors:
     print(c("1;31", "ERROR ") + e)
 
 print()
-print(c("1", "VM images to upload to LUNA (uncompressed .qcow2, exact filenames):"))
+print(c("1", "VM images (and EFIVARS .fd files) to upload to LUNA, exact filenames:"))
 img_dir = ROOT / "images"
 for img in sorted(images):
     p = img_dir / img
@@ -442,6 +455,8 @@ if MANIFEST:
         entry = vms.get(key, {})
         acl_keys = sorted(entry.get("access_control", {}))
         img = vm_image[vm]
+        efi = vm_efivars.get(vm)
+        files = [img] + ([efi] if efi else [])
         manifest_vms.append({
             "name": key,
             "vm": vm,
@@ -450,13 +465,14 @@ if MANIFEST:
             "launch": f"bin/{CODE}_launch_{vm}",
             "spice": f"bin/{CODE}_spice_{vm}" if vm in spice else None,
             "image": img,
+            "efivars": efi,
             "assessment_keys": acl_keys,
         })
         if acl_keys:
             for k in acl_keys:
-                assessment_images.setdefault(k, []).append(img)
+                assessment_images.setdefault(k, []).extend(files)
         else:
-            lab_images.append(img)
+            lab_images.extend(files)
     manifest = {
         "format": MANIFEST_FORMAT,
         "module": CODE,

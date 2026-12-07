@@ -26,6 +26,7 @@ Ask the user rather than guessing for anything you can't know: module code, VM n
 - A SPICE script's `SPICE_PORT` must match its launch script's.
 - `sccvm/<module>.toml` is edited directly; there is no generator. Valid action modes are `vm`, `spice`, `both` and `vm_with_kali_spice`. `section_actions` names must match a `category` used by a VM. Access-control times are RFC3339 with a timezone, e.g. `2026-02-16T09:00:00+00:00` (`+01:00` during BST, which runs from the last Sunday in March to the last Sunday in October).
 - Fill in `module.env`. Put anything unusual (extra disks, UEFI, networking between VMs, internet access) in `NOTES` so Systems know about it.
+- A UEFI VM sets `EFIVARS="<module>_<vm>.fd"` in its launch script, a bare filename for the writable variable store kept in `images/` next to the image. `tools/check.sh` treats it like an image: it must be uploaded to LUNA and is deployed with the VM.
 - VM images go on LUNA, Lancaster University's CIFS (SMB) file share, never in git. The path differs per user, so ask them for theirs rather than guessing; if they don't have a share yet, they should ask Systems. Images go in a folder named after the module code, as uncompressed `.qcow2` with exactly the filenames `tools/check.sh` lists. If the share is mounted on this machine, it's an ordinary path; ask the user for it, copy the images there and confirm the filenames and sizes match.
 
 ## Releases
