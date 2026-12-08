@@ -200,7 +200,7 @@ git tag 26.0.1
 git push origin 26.0.1
 ```
 
-GitHub then runs `tools/check.sh` again and publishes a release containing a bundle of your scripts, TOML and `module.env` (built by `tools/bundle.sh`). Testing releases are marked as pre-releases. If Systems have given you registry push credentials (the repository secrets `SCC_REGISTRY_USERNAME` and `SCC_REGISTRY_PASSWORD`), the same bundle is also pushed to `scc-registry.lancs.ac.uk/<your GitHub username, lower case>/<module>:<version>`; without them that step is skipped. If the check fails, nothing is published: fix it, delete the tag (`git tag -d 26.0.1 && git push origin :26.0.1`) and tag again.
+GitHub then runs `tools/check.sh` again and publishes a release containing a bundle of your scripts, TOML and `module.env` (built by `tools/bundle.sh`). Testing releases are marked as pre-releases. If Systems have given you registry push credentials (the repository secrets `SCC_REGISTRY_USERNAME` and `SCC_REGISTRY_PASSWORD`), the same bundle is also pushed to `scc-registry.lancs.ac.uk/<your GitHub username, lower case>/<module>:<version>`; without them that step is skipped. With the secrets, every pull request from a branch in your repository is also pushed, as `pr<N>-<short commit>` (e.g. `pr3-1a2b3c4`), so Systems can test it before you tag a release. If the check fails, nothing is published: fix it, delete the tag (`git tag -d 26.0.1 && git push origin :26.0.1`) and tag again.
 
 ### 9. Let Systems know
 

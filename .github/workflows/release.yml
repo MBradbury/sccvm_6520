@@ -5,7 +5,12 @@ name: release
 # Tags are academic_year.channel.version. Channel 0 is for testing and is
 # published as a pre-release; channel 1 and above is what students get.
 #
-# Each tag publishes the bundle twice:
+# Pull requests from branches in this repository push a test build to the
+# registry only, tagged pr<N>-<short sha> (e.g. pr1-a6a40d7), so Systems can
+# deploy a branch without a release being made. Forks and Dependabot get no
+# secrets, so their pull requests build without pushing.
+#
+# Each version tag publishes the bundle twice:
 #   - a GitHub release with <module>-<tag>.tar.gz and its .sha256
 #   - scc-registry.lancs.ac.uk/<namespace>/<module>:<tag>, an OCI artefact
 #     pushed with oras whose one layer is that same .tar.gz
@@ -18,6 +23,7 @@ name: release
 on:
   push:
     tags: ['*.*.*']
+  pull_request:
 
 permissions:
   contents: write
@@ -32,14 +38,33 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # On a pull request, build the branch's head commit, not GitHub's merge commit.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+
+      - name: 'Work out the version'
+        id: ver
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            echo "version=pr$PR-${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: 'Build bundle (runs tools/check.sh)'
-        run: tools/bundle.sh "$GITHUB_REF_NAME"
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: tools/bundle.sh "$VERSION"
 
       - name: 'Work out the registry repository'
         id: reg
@@ -86,32 +111,42 @@ jobs:
         env:
           REPO: ${{ steps.reg.outputs.repo }}
           MODULE: ${{ steps.reg.outputs.module }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           cd dist
-          oras push "$REPO:$GITHUB_REF_NAME" \
+          oras push "$REPO:$VERSION" \
             --artifact-type "$ARTEFACT_TYPE" \
             --artifact-platform linux/amd64 \
             --annotation "org.opencontainers.image.title=$MODULE" \
-            --annotation "org.opencontainers.image.version=$GITHUB_REF_NAME" \
-            --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "org.opencontainers.image.version=$VERSION" \
+            --annotation "org.opencontainers.image.revision=$REVISION" \
             --annotation "org.opencontainers.image.source=$source" \
             --annotation "org.scc.ci.run=$source/actions/runs/$GITHUB_RUN_ID" \
-            "$MODULE-$GITHUB_REF_NAME.tar.gz:application/vnd.scc.sccvm-lab.bundle.tar+gzip"
-          layer=$(oras manifest fetch --platform linux/amd64 "$REPO:$GITHUB_REF_NAME" | jq -r '.layers[0].digest')
-          want="sha256:$(cut -d' ' -f1 "$MODULE-$GITHUB_REF_NAME.tar.gz.sha256")"
+            "$MODULE-$VERSION.tar.gz:application/vnd.scc.sccvm-lab.bundle.tar+gzip"
+          layer=$(oras manifest fetch --platform linux/amd64 "$REPO:$VERSION" | jq -r '.layers[0].digest')
+          want="sha256:$(cut -d' ' -f1 "$MODULE-$VERSION.tar.gz.sha256")"
           if [ "$layer" != "$want" ]; then
             echo "::error::Pushed layer is $layer, expected $want"
             exit 1
           fi
-          echo "### \`$REPO:$GITHUB_REF_NAME\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Layer \`$MODULE-$GITHUB_REF_NAME.tar.gz\` $layer" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### \`$REPO:$VERSION\`"
+            echo
+            echo "Layer \`$MODULE-$VERSION.tar.gz\` $layer"
+            echo
+            echo "Deploy it to a test host with:"
+            echo
+            echo "\`-e sccvm_lab_oras_repo=$REPO -e sccvm_lab_tag=$VERSION -e sccvm_lab_sha256=${layer#sha256:}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 'Log out of SCC Registry'
         if: always() && steps.reg.outputs.push == 'true'
         run: rm -rf "$RUNNER_TEMP/oras-auth"
 
       - name: 'Release notes'
+        if: steps.ver.outputs.release == 'true'
         env:
           REPO: ${{ steps.reg.outputs.repo }}
           PUSHED: ${{ steps.reg.outputs.push }}
@@ -135,6 +170,7 @@ jobs:
           PY
 
       - name: 'Publish release'
+        if: steps.ver.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

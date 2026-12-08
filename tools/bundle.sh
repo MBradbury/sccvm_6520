@@ -4,7 +4,8 @@
 # version tag, so you don't normally need to run it yourself.
 #
 # Usage: tools/bundle.sh [version]
-#   version  academic_year.channel.version, e.g. 26.0.1 (testing) or 26.1.0 (live).
+#   version  academic_year.channel.version, e.g. 26.0.1 (testing) or 26.1.0 (live),
+#            or pr<N>-<short sha> for a pull request build, e.g. pr1-a6a40d7.
 #            Defaults to the tag on the current commit.
 #
 # The bundle holds bin/, sccvm/<module>.toml, module.env and manifest.json.
@@ -25,8 +26,8 @@ if [ -z "$VERSION" ]; then
 	echo "usage: tools/bundle.sh 26.0.1" >&2
 	exit 2
 fi
-if ! [[ "$VERSION" =~ ^[0-9]{2}\.[0-9]+\.[0-9]+$ ]]; then
-	echo "tools/bundle.sh: version '$VERSION' should be academic_year.channel.version, e.g. 26.0.1" >&2
+if ! [[ "$VERSION" =~ ^([0-9]{2}\.[0-9]+\.[0-9]+|pr[0-9]+-[0-9a-f]{7,40})$ ]]; then
+	echo "tools/bundle.sh: version '$VERSION' should be academic_year.channel.version, e.g. 26.0.1, or pr<N>-<sha>" >&2
 	exit 2
 fi
 
