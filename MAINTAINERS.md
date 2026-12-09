@@ -1,6 +1,6 @@
 # Maintainer notes (Systems)
 
-How to get a filled-in lab repo into an Ansible module role. The reference implementation is `linux/roles/events/teaching/modules/scc_253/`.
+How a filled-in lab repo gets onto the lab machines. The full workflow, including the Ansible side, is in `docs/sccvm_labs.md` in `scc-systems/ansible_workspace`.
 
 ## Giving an academic a repo
 
@@ -11,39 +11,79 @@ gh repo create scc-systems/<module>_lab --private --template scc-systems/sccvm_l
 gh api -X PUT repos/scc-systems/<module>_lab/collaborators/<their-gh-user> -f permission=push
 ```
 
+Repos made from the template don't pick up later template changes. If `tools/`, `.github/` or `CLAUDE.md` change here, copy them into existing lab repos by PR.
+
+## Releases
+
+Academics tag `academic_year.channel.version`: `26.0.x` for testing, `26.1.x` for live. Each tag runs `.github/workflows/release.yml`, which runs `tools/check.sh` and publishes:
+
+- `<module>-<tag>.tar.gz`: `bin/`, `sccvm/<module>.toml`, `module.env` and `manifest.json`
+- `<module>-<tag>.tar.gz.sha256`
+- release notes listing the images and bridges
+
+Channel 0 tags are pre-releases. The bundle is reproducible: the same commit always gives the same checksum.
+
+`manifest.json` (format 1) is what the Ansible role reads:
+
+```json
+{
+  "format": 1,
+  "module": "sccm_7604",
+  "version": "26.0.1",
+  "deploy_to": "both",
+  "toml": "sccvm/sccm_7604.toml",
+  "vms": [{"name": "sccm_7604_lab_kali", "vm": "lab_kali", "launch": "bin/...", "spice": "bin/...",
+           "image": "sccm_7604_lab_kali.qcow2", "assessment_keys": []}],
+  "images": {"lab": ["sccm_7604_lab_kali.qcow2"], "assessment": {"day": ["sccm_7604_group_assessment_kali.qcow2"]}},
+  "bridges": [{"name": "br0", "ip": "192.168.1.1/24"}]
+}
+```
+
+It also carries `module_name`, `convenor`, `convenor_email`, `term`, `start_date` and `notes` from `module.env`. Bump `MANIFEST_FORMAT` in `tools/check.sh` for any change that isn't purely additive.
+
 ## Hand-off checklist
 
-1. `tools/check.sh` passes on their default branch (CI badge / Actions tab).
-2. Every image listed by `tools/check.sh` is on `<LUNA_SHARE_PATH>/<module>/`, with the exact filename, as uncompressed qcow2.
-3. `module.env` is filled in: dates, `DEPLOY_TO`, `NOTES`.
+1. The release workflow succeeded for the tag they gave you.
+2. `module.env` dates match the module's requirements and the term calendar.
+3. The `access_control` windows match what the academic asked for.
+4. Every image in the release notes is on their LUNA share, uncompressed.
+5. The bridges in the release notes exist, with those IPs, in the inventory spec for the target hosts.
 
-## Mapping into the role
+Send corrections back to the academic and wait for a new tag, rather than editing their repo.
 
-| Lab repo | Role (`linux/roles/events/teaching/modules/<module>/`) |
-|---|---|
-| `bin/*` | `files/bin/*`, deployed with `copy` to `<install_dir>/bin/` mode 0755. The scripts need no templating: they resolve `LAB_DIR` to `$HOME/.<module>` |
-| `sccvm/<module>.toml` | `templates/sccvm_config.toml.j2`, deployed to `/etc/sccvm/conf.d/<module>.toml`. Turn the `access_control` dates into `defaults/main.yml` vars, as `scc_253_assessment_start/end` does |
-| image filenames (`IMAGE=`) | a `defaults/main.yml` list, downloaded to `<install_dir>/images/` |
-| LUNA images | asset server `teaching/{{ scc_academic_year }}/<module>/` |
-| `module.env` | the `Module Details` debug task + metapackages in `tasks/<year>.yml` |
+## Asset server
 
-Directory layout on the host must match what the scripts expect:
-
-```
-/opt/<module>/              copied per user to ~/.<module>/ at login
-├── bin/<module>_*          from bin/
-└── images/<image>.qcow2    flat, unique names
+```bash
+gh release download <tag> -R <owner>/<repo> -D /tmp/<module>
 ```
 
-Reuse from scc_253:
-- `templates/scc253_setup.sh.j2` and the `/etc/skel/.profile` hook in `tasks/lab/2025_2026.yml` (per-user `cp -a --reflink=auto` copy, which is a cheap reflink on the btrfs lab machines but a full copy anywhere else, so check the filesystem on new targets)
-- `tasks/lab/deploy_sccvm_config.yml` (installs sccvm and drops the TOML)
-- the checksum task
+Copy to `scc-assets:/docker/vols/nginx_www/teaching/<academic_year>/<module>/`:
 
-For VDI (`DEPLOY_TO=vdi|both`), scc_253 uses `sccvm_config_vdi.toml.j2` with script paths under the install dir rather than `$HOME`. Do the same here: replace `$HOME/.<module>` with `{{ <module>_install_dir }}` in the VDI copy, and set `LAB_DIR` accordingly.
+```
+<module>-<tag>.tar.gz
+<module>-<tag>.tar.gz.sha256
+images/<module>_<vm>.qcow2                     lab VMs (no access_control)
+assessment/<key>/images/<module>_<vm>.qcow2    one folder per access_control key
+```
+
+A VM with several `access_control` keys needs its image under each key.
+
+## On the lab machine
+
+```
+/opt/<module>/bin/                     from the bundle; copied to ~/.<module>/bin at login
+/opt/<module>/images/                  lab images; reflink copied to ~/.<module>/images at login
+/opt/<module>/assessment/<key>/        locked (root:root 0700) until the window opens
+/etc/sccvm/conf.d/<module>.toml        from the bundle, unchanged
+```
+
+- sccvm_manager runs every minute from cron. It unlocks `assessment/<key>/` read-only to `scc_users` while the window is open, and locks it again afterwards. On locking it sets the wipe flag, so the next boot wipes local home profiles.
+- When a student launches a VM with an open window, sccvm copies `assessment/<key>/` into `~/.<module>/` (missing files only, by reflink), so the launch script finds the image under `$LAB_DIR/images/` as usual.
+- The reflink copies are cheap on the btrfs lab machines but full copies anywhere else, so check the filesystem on new targets.
+- For VDI (`DEPLOY_TO` of `vdi` or `both`), the TOML's `$HOME/.<module>` paths are replaced with the install directory at deploy time.
 
 ## sccvm behaviour worth knowing
 
 - The module tab name is the TOML filename in upper case, so `scc_253.toml` becomes `SCC_253`. `module = "..."` in each VM must match it or be omitted.
-- sccvm runs `script` / `spice_script` directly with no arguments, which is why every VM has its own self-contained SPICE script, as in scc_253.
+- sccvm runs `script` / `spice_script` directly with no arguments, which is why every VM has its own self-contained SPICE script.
 - Action modes: `vm`, `spice`, `both`, `vm_with_kali_spice` (SPICE only for VMs whose name contains "kali").

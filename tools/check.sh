@@ -1,16 +1,19 @@
 #!/bin/bash
 # Validate this lab repo before handing it to Systems.
-# Usage: tools/check.sh        (run from anywhere inside the repo)
+# Usage: tools/check.sh                        (run from anywhere inside the repo)
+#        tools/check.sh --manifest <file>      also write the bundle manifest (JSON)
 # Needs: bash, python3 >= 3.11 (for tomllib). Exits non-zero if anything is wrong.
 #
 # Problems are reported as ERROR (the check fails) or WARN (it still passes).
 # What is checked:
 #
-# Module code
+# Module code and details
 #   - MODULE_CODE in module.env looks like scc_253 or sccm_5550 (lower case).
+#   - DEPLOY_TO is lab, vdi or both.
+#   - Warning if START_DATE is not a YYYY-MM-DD date, or is already in the past.
 #   - Once MODULE_CODE is no longer sccm_0000, no file name or contents still
 #     contains sccm_0000 / SCCM_0000 (a half-finished rename). The READMEs,
-#     tools/, .github/ and images/ are skipped as they mention it on purpose.
+#     tools/, .github/, images/ and dist/ are skipped.
 #
 # Scripts in bin/
 #   - Every name is <module>_launch_<vm> or <module>_spice_<vm>, with no file
@@ -21,18 +24,25 @@
 #   - The filename is the VM name: bin/<module>_launch_<vm>, where <vm> uses
 #     only lower-case letters, digits and underscores. The script reads VM_NAME from
 #     its own filename, so it is not filled in by hand.
-#   - The FILL IN block sets IMAGE, CPUS, MEMORY, MAC, QMP_PORT and SPICE_PORT,
-#     none of them empty.
+#   - The FILL IN block sets IMAGE, CPUS, MEMORY, QMP_PORT and SPICE_PORT,
+#     none of them empty, and one network card: MAC and BRIDGE. A VM with more
+#     than one network card uses numbered pairs instead (MAC1 and BRIDGE1,
+#     MAC2 and BRIDGE2, ...). Each bridge may have an IP (BRIDGE_IP, BRIDGE1_IP,
+#     ...) in CIDR form, e.g. 192.168.1.1/24.
 #   - The script contains LAB_DIR="${LAB_DIR:-$HOME/.<module>}" so that, once
 #     deployed, it finds the student's own copy of the images.
 #   - IMAGE is a bare filename ending in .qcow2 (warning if it is not prefixed
 #     <module>_<vm>.qcow2, matching the script name).
+#   - EFIVARS, if set (a UEFI VM's writable variable store), is a bare filename
+#     ending in .fd. It lives in images/ next to the image, goes to LUNA with it
+#     and is deployed with it, so it is listed and checked like an image.
 #   - MAC looks like 52:54:00:xx:xx:xx, and ports are numbers in 1025-65535.
 #
 # Uniqueness across all VMs
 #   - No image filename is used by more than one VM.
 #   - No MAC address is used more than once.
 #   - No port is used more than once (QMP and SPICE ports together).
+#   - A bridge used by several VMs has the same IP in every script that gives one.
 #
 # SPICE scripts (bin/<module>_spice_<vm>)
 #   - Each has a matching bin/<module>_launch_<vm>, and its SPICE_PORT is the
@@ -72,12 +82,35 @@
 #     must be uploaded to LUNA, and whether each is present in images/ (with
 #     its size).
 #
+# Manifest (--manifest <file>, used by tools/bundle.sh)
+#   - Only written when there are no errors. Lists the module details, every VM,
+#     the lab images, the assessment images grouped by access_control key, and
+#     the bridges, for the Systems Ansible role to deploy from.
+#
 # Not checked: whether QEMU actually boots the image, whether the copy on LUNA
 # matches the one in images/, or whether the QEMU hardware options are sensible.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+MANIFEST=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--manifest)
+			MANIFEST="${2:?--manifest needs a file path}"
+			shift 2
+			;;
+		*)
+			echo "usage: tools/check.sh [--manifest <file>]" >&2
+			exit 2
+			;;
+	esac
+done
+# Make the manifest path absolute, so it doesn't depend on where python runs
+if [ -n "$MANIFEST" ]; then
+	MANIFEST="$(cd "$(dirname "$MANIFEST")" && pwd)/$(basename "$MANIFEST")"
+fi
 
 if ! python3 -c 'import sys, tomllib; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
 	echo "tools/check.sh needs python3 3.11 or newer (for tomllib)." >&2
@@ -93,13 +126,15 @@ if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 	TRACKED_FILES="$(git -C "$ROOT" ls-files)"
 fi
 
-export ROOT MODULE_CODE TRACKED_FILES
+export ROOT MODULE_CODE TRACKED_FILES MANIFEST
 exec python3 -I - <<'PY'
+import ipaddress
+import json
 import os
 import re
 import sys
 import tomllib
-from datetime import datetime
+from datetime import date, datetime
 try:
     from zoneinfo import ZoneInfo
     UK = ZoneInfo("Europe/London")
@@ -110,6 +145,8 @@ from pathlib import Path
 ROOT = Path(os.environ["ROOT"])
 CODE = os.environ.get("MODULE_CODE", "")
 TRACKED = [f for f in os.environ.get("TRACKED_FILES", "").splitlines() if f]
+MANIFEST = os.environ.get("MANIFEST", "")
+MANIFEST_FORMAT = 1
 TEMPLATE_CODE = "sccm_0000"
 IMAGE_EXTS = (".qcow2", ".img", ".raw", ".iso", ".vmdk", ".vdi", ".vhd", ".vhdx", ".ova", ".ovf",
               ".xz", ".gz", ".zst", ".zip", ".7z", ".tar", ".bz2")
@@ -130,7 +167,7 @@ if CODE != TEMPLATE_CODE:
     skip = {"README.md", "MAINTAINERS.md", "CLAUDE.md", "AGENTS.md"}
     for p in sorted(ROOT.rglob("*")):
         rel = p.relative_to(ROOT).as_posix()
-        if p.is_dir() or rel in skip or rel.startswith((".git/", ".github/", "tools/", "images/")):
+        if p.is_dir() or rel in skip or rel.startswith((".git/", ".github/", "tools/", "images/", "dist/")):
             continue
         if TEMPLATE_CODE in rel:
             err(f"{rel}: filename still contains '{TEMPLATE_CODE}' - rename it to use '{CODE}'")
@@ -157,10 +194,20 @@ def fill_in(path):
     """Return the KEY=value assignments from a script's FILL IN block."""
     out = {}
     for line in path.read_text().splitlines():
-        m = re.match(r'^([A-Z0-9_]+)=("?)([^"#]*?)\2\s*(#.*)?$', line)
+        m = re.match(r'^([A-Z][A-Z0-9_]*)=("?)([^"#]*?)\2\s*(#.*)?$', line)
         if m:
             out.setdefault(m.group(1), m.group(3).strip())
     return out
+
+env = fill_in(ROOT / "module.env")
+if env.get("DEPLOY_TO") not in ("lab", "vdi", "both"):
+    err(f"module.env: DEPLOY_TO={env.get('DEPLOY_TO')!r} must be lab, vdi or both")
+try:
+    start_date = date.fromisoformat(env.get("START_DATE", ""))
+    if start_date < date.today():
+        warn(f"module.env: START_DATE={env['START_DATE']} is in the past - is it this year's first teaching day?")
+except ValueError:
+    warn(f"module.env: START_DATE={env.get('START_DATE')!r} should be a date like 2027-01-11")
 
 launch = {p.name[len(f"{CODE}_launch_"):]: p for p in bin_files if p.name.startswith(f"{CODE}_launch_")}
 spice = {p.name[len(f"{CODE}_spice_"):]: p for p in bin_files if p.name.startswith(f"{CODE}_spice_")}
@@ -184,16 +231,44 @@ for vm, p in launch.items():
 
 # 3. Launch scripts: unique image / MAC / ports --------------------------------
 images, macs, ports = {}, {}, {}
+vm_image = {}
+vm_efivars = {}  # vm -> EFIVARS .fd file, deployed alongside its image
+bridges = {}  # bridge name -> {ip: [scripts]}
 for vm, p in launch.items():
     v = fill_in(p)
     rel = f"bin/{p.name}"
     for key in ("IMAGE", "CPUS", "MEMORY", "QMP_PORT", "SPICE_PORT"):
         if not v.get(key):
             err(f"{rel}: FILL IN value {key}= is missing or empty")
-    if not v.get("MAC"):
-        for key in ("MAC1", "MAC2"):
-            if not v.get(key):
-                err(f"{rel}: FILL IN value {key}= is missing or empty")
+
+    # Network cards: MAC + BRIDGE, or numbered MAC1 + BRIDGE1, MAC2 + BRIDGE2, ...
+    nics = sorted(m.group(1) for k in v if (m := re.fullmatch(r"MAC([0-9]*)", k)))
+    if not nics:
+        err(f"{rel}: FILL IN value MAC= is missing (or MAC1=, MAC2=, ... for more than one network card)")
+    elif "" in nics and len(nics) > 1:
+        err(f"{rel}: use either MAC= or numbered MAC1=, MAC2=, ..., not both")
+    for n in nics:
+        mac = v.get(f"MAC{n}", "")
+        if not mac:
+            err(f"{rel}: FILL IN value MAC{n}= is empty")
+        elif not re.fullmatch(r"52:54:00(:[0-9a-fA-F]{2}){3}", mac):
+            err(f"{rel}: MAC{n}={mac!r} should look like 52:54:00:xx:xx:xx")
+        else:
+            macs.setdefault(mac.lower(), []).append(rel)
+        br = v.get(f"BRIDGE{n}", "")
+        if not br:
+            err(f"{rel}: MAC{n}= needs a matching BRIDGE{n}= (e.g. br1)")
+            continue
+        if not re.fullmatch(r"[a-z][a-z0-9]{0,14}", br):
+            err(f"{rel}: BRIDGE{n}={br!r} is not a valid bridge name")
+        ip = v.get(f"BRIDGE{n}_IP", "")
+        if ip:
+            try:
+                ip = str(ipaddress.ip_interface(ip))
+            except ValueError:
+                err(f"{rel}: BRIDGE{n}_IP={ip!r} should look like 192.168.1.1/24")
+                ip = ""
+        bridges.setdefault(br, {}).setdefault(ip, []).append(rel)
     lab_line = f'LAB_DIR="${{LAB_DIR:-$HOME/.{CODE}}}"'
     if lab_line not in p.read_text():
         err(f"{rel}: must contain the line {lab_line}")
@@ -207,18 +282,16 @@ for vm, p in launch.items():
         elif img != f"{CODE}_{vm}.qcow2":
             warn(f"{rel}: IMAGE={img!r} - suggest {CODE}_{vm}.qcow2 to match the script name")
         images.setdefault(img, []).append(rel)
+        vm_image[vm] = img
 
-    mac = v.get("MAC", "")
-    if mac:
-        if not re.fullmatch(r"52:54:00(:[0-9a-fA-F]{2}){3}", mac):
-            err(f"{rel}: MAC={mac!r} should look like 52:54:00:xx:xx:xx")
-        macs.setdefault(mac.lower(), []).append(rel)
-    else:
-        for key in ("MAC1", "MAC2"):
-            mac = v.get(key, "")
-            if not re.fullmatch(r"52:54:00(:[0-9a-fA-F]{2}){3}", mac):
-                err(f"{rel}: {key}={mac!r} should look like 52:54:00:xx:xx:xx")
-            macs.setdefault(mac.lower(), []).append(rel)
+    efi = v.get("EFIVARS", "")
+    if efi:
+        if "/" in efi:
+            err(f"{rel}: EFIVARS={efi!r} must be a bare filename (no folders) - it lives in images/ with the image")
+        elif not efi.endswith(".fd"):
+            err(f"{rel}: EFIVARS={efi!r} should be the UEFI variable store, ending in .fd")
+        images.setdefault(efi, []).append(rel)
+        vm_efivars[vm] = efi
 
     for key in ("QMP_PORT", "SPICE_PORT"):
         port = v.get(key, "")
@@ -241,6 +314,11 @@ for mac, where in macs.items():
 for port, where in ports.items():
     if len(where) > 1:
         err(f"port {port} is used more than once: {', '.join(where)}")
+for br, by_ip in bridges.items():
+    ips = sorted(ip for ip in by_ip if ip)
+    if len(ips) > 1:
+        detail = "; ".join(f"{ip} in {', '.join(by_ip[ip])}" for ip in ips)
+        err(f"bridge {br} is given different IPs: {detail}")
 
 for vm, p in spice.items():
     if vm not in launch:
@@ -253,6 +331,7 @@ if tomls != [expected_toml]:
     err(f"sccvm/: expected exactly one file, sccvm/{CODE}.toml (found: {', '.join(t.name for t in tomls) or 'none'})")
 
 referenced = set()
+vms = {}
 if expected_toml.exists():
     try:
         cfg = tomllib.loads(expected_toml.read_text())
@@ -349,7 +428,7 @@ for e in errors:
     print(c("1;31", "ERROR ") + e)
 
 print()
-print(c("1", "VM images to upload to LUNA (uncompressed .qcow2, exact filenames):"))
+print(c("1", "VM images (and EFIVARS .fd files) to upload to LUNA, exact filenames:"))
 img_dir = ROOT / "images"
 for img in sorted(images):
     p = img_dir / img
@@ -362,6 +441,62 @@ for img in sorted(images):
 print()
 if errors:
     print(c("1;31", f"{len(errors)} error(s) - fix these before handing over."))
+    if MANIFEST:
+        print(f"No manifest written to {MANIFEST}.", file=sys.stderr)
     sys.exit(1)
+
+# Manifest ---------------------------------------------------------------------
+# What the Systems Ansible role deploys from. Bump MANIFEST_FORMAT on any
+# change that isn't purely additive, so the role can refuse what it can't read.
+if MANIFEST:
+    manifest_vms, lab_images, assessment_images = [], [], {}
+    for vm in sorted(launch):
+        key = toml_key(vm)
+        entry = vms.get(key, {})
+        acl_keys = sorted(entry.get("access_control", {}))
+        img = vm_image[vm]
+        efi = vm_efivars.get(vm)
+        files = [img] + ([efi] if efi else [])
+        manifest_vms.append({
+            "name": key,
+            "vm": vm,
+            "display_name": entry.get("display_name", ""),
+            "category": entry.get("category", ""),
+            "launch": f"bin/{CODE}_launch_{vm}",
+            "spice": f"bin/{CODE}_spice_{vm}" if vm in spice else None,
+            "image": img,
+            "efivars": efi,
+            "assessment_keys": acl_keys,
+        })
+        if acl_keys:
+            for k in acl_keys:
+                assessment_images.setdefault(k, []).extend(files)
+        else:
+            lab_images.extend(files)
+    manifest = {
+        "format": MANIFEST_FORMAT,
+        "module": CODE,
+        "version": os.environ.get("BUNDLE_VERSION", "dev"),
+        "module_name": env.get("MODULE_NAME", ""),
+        "convenor": env.get("CONVENOR", ""),
+        "convenor_email": env.get("CONVENOR_EMAIL", ""),
+        "term": env.get("TERM", ""),
+        "start_date": env.get("START_DATE", ""),
+        "deploy_to": env.get("DEPLOY_TO", ""),
+        "notes": env.get("NOTES", ""),
+        "toml": f"sccvm/{CODE}.toml",
+        "vms": manifest_vms,
+        "images": {
+            "lab": sorted(lab_images),
+            "assessment": {k: sorted(v) for k, v in sorted(assessment_images.items())},
+        },
+        "bridges": [
+            {"name": br, "ip": next((ip for ip in sorted(by_ip) if ip), None)}
+            for br, by_ip in sorted(bridges.items())
+        ],
+    }
+    Path(MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Manifest written to {MANIFEST}")
+
 print(c("1;32", "All checks passed.") + (f" ({len(warnings)} warning(s))" if warnings else ""))
 PY

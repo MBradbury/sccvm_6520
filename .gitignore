@@ -24,3 +24,6 @@ images/*
 !images/README.md
 
 **/.DS_Store
+
+# Release bundles built by tools/bundle.sh
+dist/
